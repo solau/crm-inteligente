@@ -1,262 +1,24 @@
-import { createClient } from '@supabase/supabase-js';
 import { KanbanBoard } from '@/components/KanbanBoard';
 import SyncKanbanButton from '@/components/SyncKanbanButton';
 import HourlyGoalMonitor from '@/components/HourlyGoalMonitor';
 import { getSession } from '@/lib/auth';
-import { startOfTodayUTC } from '@/lib/utils/dateUtils';
-
-function isSamePhone(p1: string | null | undefined, p2: string | null | undefined): boolean {
-  if (!p1 || !p2) return false;
-  const d1 = p1.replace(/\D/g, '');
-  const d2 = p2.replace(/\D/g, '');
-  if (d1 === d2) return true;
-  if (d1.length >= 10 && d2.length >= 10) {
-    const k1 = `${d1.slice(0, 2)}${d1.slice(-8)}`;
-    const k2 = `${d2.slice(0, 2)}${d2.slice(-8)}`;
-    return k1 === k2;
-  }
-  return false;
-}
+import { getKanbanInitialData, MAX_COLUMN_PAGE_SIZE } from '@/lib/services/kanbanDataService';
 
 export default async function KanbanPage() {
   const session = await getSession();
-  
-  const supabase = createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    {
-      global: {
-        fetch: (url, options) => fetch(url, { ...options, cache: 'no-store' })
-      }
-    }
-  );
+  const { paginatedColumns, stats } = await getKanbanInitialData(session?.id, MAX_COLUMN_PAGE_SIZE);
 
-  // Busca preferências de TODOS os clientes cadastrados com paginação (evita o limite padrão de 1000 do Supabase)
-  const prefMap = new Map<string, string>();
-  const createdAtMap = new Map<string, string>();
-  let prefFrom = 0;
-  const prefStep = 1000;
-  let hasMorePrefs = true;
-
-  while (hasMorePrefs) {
-    const { data: prefBatch, error: prefErr } = await supabase
-      .from('clients')
-      .select('id, preferences, created_at')
-      .not('preferences', 'is', null)
-      .order('id')
-      .range(prefFrom, prefFrom + prefStep - 1);
-
-    if (prefErr || !prefBatch || prefBatch.length === 0) {
-      break;
-    }
-
-    prefBatch.forEach((p: any) => {
-      if (p.preferences) prefMap.set(p.id, p.preferences);
-      if (p.created_at) createdAtMap.set(p.id, p.created_at);
-    });
-
-    if (prefBatch.length < prefStep) {
-      hasMorePrefs = false;
-    } else {
-      prefFrom += prefStep;
-    }
-  }
-
-  // Busca os dados da view que alimenta o radar com paginação para ignorar o limite de 1000 linhas
-  let clients: any[] = [];
-  let from = 0;
-  const step = 1000;
-  let hasMore = true;
-
-  while (hasMore) {
-    const { data, error } = await supabase
-      .from('vw_client_radar')
-      .select('*')
-      .order('id')
-      .range(from, from + step - 1);
-      
-    if (error) {
-      console.error("Erro ao buscar clientes no Kanban:", error);
-      break;
-    }
-    
-    if (data && data.length > 0) {
-      for (const row of data) {
-        row.preferences = prefMap.get(row.id) || null;
-        row.created_at = createdAtMap.get(row.id) || row.created_at || null;
-        const existingIdx = clients.findIndex(c => c.id === row.id || isSamePhone(c.phone, row.phone));
-        if (existingIdx === -1) {
-          clients.push(row);
-        } else {
-          const existing = clients[existingIdx];
-          const hasPurchaseExisting = (existing.total_spent && existing.total_spent > 0) || Boolean(existing.last_purchase_date);
-          const hasPurchaseNew = (row.total_spent && row.total_spent > 0) || Boolean(row.last_purchase_date);
-          
-          if (!hasPurchaseExisting && hasPurchaseNew) {
-            clients[existingIdx] = row;
-          } else if (!hasPurchaseExisting && !hasPurchaseNew) {
-            const existingScore = (existing.cashback_balance || 0) * 1000 + (existing.lead_score || 0);
-            const newScore = (row.cashback_balance || 0) * 1000 + (row.lead_score || 0);
-            if (newScore > existingScore) {
-              clients[existingIdx] = row;
-            }
-          }
-        }
-      }
-      if (data.length < step) {
-        hasMore = false;
-      } else {
-        from += step;
-      }
-    } else {
-      hasMore = false;
-    }
-  }
-
-  // Busca interações dos últimos 30 dias para lógica de Cooldown e Pós-Venda
-  const thirtyDaysAgoCooldown = new Date();
-  thirtyDaysAgoCooldown.setDate(thirtyDaysAgoCooldown.getDate() - 30);
-  thirtyDaysAgoCooldown.setHours(0, 0, 0, 0);
-  
-  const { data: interactionsData } = await supabase
-    .from('client_interactions')
-    .select('client_id, created_at, campaign_type')
-    .gte('created_at', thirtyDaysAgoCooldown.toISOString())
-    .order('created_at', { ascending: false });
-    
-  // Mapeia para pegar a interação mais recente geral, e a interação mais recente de PÓS_VENDA
-  const lastInteractions: Record<string, { latest: { date: string, campaign: string } | null, latestPosVenda: { date: string, campaign: string } | null }> = {};
-  if (interactionsData) {
-    for (const int of interactionsData) {
-      if (!lastInteractions[int.client_id]) {
-        lastInteractions[int.client_id] = { latest: null, latestPosVenda: null };
-      }
-      
-      const record = lastInteractions[int.client_id];
-      
-      if (!record.latest) {
-        record.latest = { date: int.created_at, campaign: int.campaign_type };
-      }
-      
-      if (!record.latestPosVenda && int.campaign_type === 'POS_VENDA') {
-        record.latestPosVenda = { date: int.created_at, campaign: int.campaign_type };
-      }
-    }
-  }
-
-  let sellerName = 'Vendedor';
-  
-  // Stats
-  let msgs1d = 0;
-  let diffMsgs1d = 0;
-  
-  let msgs7d = 0;
-  let diffMsgs7d = 0;
-  
-  let msgs30d = 0;
-  let conv30d = 0;
-  let diffMsgs30d = 0;
-  let diffConv30d = 0;
-  
-  if (session?.id) {
-    const { data: profile } = await supabase
-      .from('user_profiles')
-      .select('name')
-      .eq('id', session.id)
-      .single();
-      
-    if (profile) sellerName = profile.name;
-    
-    // Obter todas as interações dos últimos 30 dias (Equipe toda)
-    const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
-    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-    const todayStr = startOfTodayUTC();
-    
-    const { data: allInteractions } = await supabase
-      .from('client_interactions')
-      .select('user_id, created_at, sales_attribution(id)')
-      .gte('created_at', thirtyDaysAgo);
-
-    if (allInteractions) {
-      type UserStats = { m1: number, m7: number, m30: number, s30: number };
-      const statsByUser: Record<string, UserStats> = {};
-      
-      for (const int of allInteractions) {
-        if (!int.user_id) continue;
-        if (!statsByUser[int.user_id]) {
-          statsByUser[int.user_id] = { m1: 0, m7: 0, m30: 0, s30: 0 };
-        }
-        
-        const isToday = int.created_at >= todayStr;
-        const is7d = int.created_at >= sevenDaysAgo;
-        const hasSale = int.sales_attribution && int.sales_attribution.length > 0;
-        
-        // 30d
-        statsByUser[int.user_id].m30++;
-        if (hasSale) statsByUser[int.user_id].s30++;
-        
-        // 7d
-        if (is7d) {
-          statsByUser[int.user_id].m7++;
-        }
-        
-        // 1d
-        if (isToday) {
-          statsByUser[int.user_id].m1++;
-        }
-      }
-      
-      const myStats = statsByUser[session.id] || { m1: 0, m7: 0, m30: 0, s30: 0 };
-      msgs1d = myStats.m1;
-      msgs7d = myStats.m7;
-      msgs30d = myStats.m30;
-      conv30d = msgs30d > 0 ? (myStats.s30 / msgs30d) * 100 : 0;
-
-      // Regra: Para médias de equipe, considerar apenas usuários ativos no mês (> 50 mensagens no mês)
-      const otherActiveUsers = Object.keys(statsByUser).filter(id => id !== session.id && statsByUser[id].m30 > 50);
-      const otherUsers = otherActiveUsers.length > 0 
-        ? otherActiveUsers 
-        : Object.keys(statsByUser).filter(id => id !== session.id);
-      if (otherUsers.length > 0) {
-        // Averages
-        let teamM1 = 0;
-        let teamM7 = 0;
-        let teamM30 = 0;
-        let teamC30 = 0;
-        
-        for (const id of otherUsers) {
-          const u = statsByUser[id];
-          teamM1 += u.m1;
-          teamM7 += u.m7;
-          teamM30 += u.m30;
-          teamC30 += u.m30 > 0 ? (u.s30 / u.m30) * 100 : 0;
-        }
-        
-        teamM1 /= otherUsers.length;
-        teamM7 /= otherUsers.length;
-        teamM30 /= otherUsers.length;
-        teamC30 /= otherUsers.length;
-        
-        if (teamM1 > 0) diffMsgs1d = ((msgs1d - teamM1) / teamM1) * 100;
-        else if (msgs1d > 0) diffMsgs1d = 100;
-        
-        if (teamM7 > 0) diffMsgs7d = ((msgs7d - teamM7) / teamM7) * 100;
-        else if (msgs7d > 0) diffMsgs7d = 100;
-        
-        if (teamM30 > 0) diffMsgs30d = ((msgs30d - teamM30) / teamM30) * 100;
-        else if (msgs30d > 0) diffMsgs30d = 100;
-        
-        if (teamC30 > 0) diffConv30d = ((conv30d - teamC30) / teamC30) * 100;
-        else if (conv30d > 0) diffConv30d = 100;
-        
-      } else {
-        if (msgs1d > 0) diffMsgs1d = 100;
-        if (msgs7d > 0) diffMsgs7d = 100;
-        if (msgs30d > 0) diffMsgs30d = 100;
-        if (conv30d > 0) diffConv30d = 100;
-      }
-    }
-  }
+  const {
+    sellerName,
+    msgs1d,
+    diffMsgs1d,
+    msgs7d,
+    diffMsgs7d,
+    msgs30d,
+    conv30d,
+    diffMsgs30d,
+    diffConv30d
+  } = stats;
 
   return (
     <div className="min-h-screen bg-black/90 pt-8 px-4 md:px-8 relative">
@@ -365,9 +127,8 @@ export default async function KanbanPage() {
         
         {/* Kanban Board Container */}
         <KanbanBoard 
-          clients={clients || []} 
+          initialColumns={paginatedColumns} 
           session={session}
-          lastInteractions={lastInteractions}
         />
       </div>
     </div>
