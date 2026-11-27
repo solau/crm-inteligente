@@ -123,9 +123,9 @@ describe('Kanban Logic - Cooldown and Priority Rules', () => {
   });
 
   test('DEVE aparecer em POS_VENDA se cooldown de 15d expirou E houve nova compra após o último POS_VENDA', () => {
-    // POS_VENDA há 16 dias, nova compra há 2 dias → cooldown expirado E nova compra → aparece
+    // POS_VENDA há 16 dias, nova compra há 3 dias → cooldown expirado E nova compra → aparece
     const posVendaDate = createDate(-16);
-    const newPurchaseDate = createDate(-2);
+    const newPurchaseDate = createDate(-3);
     const client = { ...baseClient, last_purchase_date: newPurchaseDate };
     const interactions: Record<string, ClientInteractions> = {
       '1': { latest: { date: posVendaDate, campaign: 'POS_VENDA' }, latestPosVenda: { date: posVendaDate, campaign: 'POS_VENDA' } }
@@ -228,13 +228,13 @@ describe('Kanban Logic - Cooldown and Priority Rules', () => {
   test('Pós-Venda: Interação de CASHBACK no mesmo dia da compra NÃO deve bloquear POS_VENDA', () => {
     // Vendedor mandou cashback/qualquer coisa no mesmo dia da compra, mas não o POS_VENDA
     // Cliente ainda precisa receber o pós-venda
-    const purchaseDate = createDate(-2);
+    const purchaseDate = createDate(-3);
     const interactions: Record<string, ClientInteractions> = {
       '1': { latest: { date: purchaseDate, campaign: 'CASHBACK_15D' }, latestPosVenda: null }
     };
     const client = { ...baseClient, last_purchase_date: purchaseDate };
     const result = getKanbanColumns([client], interactions, new Set());
-    // Comprou há 2 dias, só recebeu CASHBACK, não POS_VENDA → DEVE aparecer no Pós-Venda
+    // Comprou há 3 dias, só recebeu CASHBACK, não POS_VENDA → DEVE aparecer no Pós-Venda
     expect(result.colPosVenda.map(c => c.id)).toContain('1');
   });
 
@@ -276,6 +276,24 @@ describe('Kanban Logic - Cooldown and Priority Rules', () => {
     const result = getKanbanColumns([client], interactions, new Set());
     // Já recebeu POS_VENDA após a compra → NÃO deve aparecer
     expect(result.colPosVenda.map(c => c.id)).not.toContain('1');
+  });
+
+  test('Ordenação: quem menos recebeu mensagem no histórico geral aparece primeiro (com desempate pelo critério da coluna)', () => {
+    const c1: KanbanClient = { ...baseClient, id: 'c1', phone: '11999990001', last_purchase_date: createDate(-60), lead_score: 95 };
+    const c2: KanbanClient = { ...baseClient, id: 'c2', phone: '11999990002', last_purchase_date: createDate(-60), lead_score: 50 };
+    const c3: KanbanClient = { ...baseClient, id: 'c3', phone: '11999990003', last_purchase_date: createDate(-60), lead_score: 80 };
+
+    const totalMessagesByClient = {
+      c1: 5,
+      c2: 0,
+      c3: 2
+    };
+
+    const result = getKanbanColumns([c1, c2, c3], {}, new Set(), new Date(), totalMessagesByClient);
+    expect(result.col45d.map(c => c.id)).toEqual(['c2', 'c3', 'c1']);
+    expect(result.col45d[0].totalMessageCount).toBe(0);
+    expect(result.col45d[1].totalMessageCount).toBe(2);
+    expect(result.col45d[2].totalMessageCount).toBe(5);
   });
 
 });

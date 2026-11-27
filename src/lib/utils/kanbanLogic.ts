@@ -42,7 +42,8 @@ export function getKanbanColumns(
   clients: KanbanClient[],
   lastInteractions: Record<string, ClientInteractions>,
   localContacted: Set<string>,
-  now: Date = new Date()
+  now: Date = new Date(),
+  totalMessagesByClient: Record<string, number> = {}
 ): KanbanColumns {
   
   const today = new Date(now);
@@ -328,40 +329,43 @@ export function getKanbanColumns(
     }
   }
 
-  // Ordenações
-  colEventos.sort((a, b) => (b.lead_score ?? 0) - (a.lead_score ?? 0));
-  colKits.sort((a, b) => (b.lead_score ?? 0) - (a.lead_score ?? 0));
-  colCorridaAlphaville.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-  colBpe25.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-  colLeadsWhatsapp.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-  colPosVenda.sort((a, b) => new Date(b.last_purchase_date!).getTime() - new Date(a.last_purchase_date!).getTime());
-  
-  col1d.sort((a, b) => new Date(a.next_expire_date!).getTime() - new Date(b.next_expire_date!).getTime());
-  col5d.sort((a, b) => new Date(a.next_expire_date!).getTime() - new Date(b.next_expire_date!).getTime());
-  col10d.sort((a, b) => new Date(a.next_expire_date!).getTime() - new Date(b.next_expire_date!).getTime());
-  col15d.sort((a, b) => new Date(a.next_expire_date!).getTime() - new Date(b.next_expire_date!).getTime());
-  
-  col45d.sort((a, b) => (b.lead_score ?? 0) - (a.lead_score ?? 0));
-  col90d.sort((a, b) => (b.lead_score ?? 0) - (a.lead_score ?? 0));
+  // Ordenações: primeiro quem menos recebeu mensagens no histórico geral, depois critério específico da coluna
+  const sortByTotalMessagesFirst = (
+    list: KanbanClient[],
+    tieBreaker: (a: KanbanClient, b: KanbanClient) => number
+  ) => {
+    list.sort((a, b) => {
+      const countA = totalMessagesByClient[a.id] ?? 0;
+      const countB = totalMessagesByClient[b.id] ?? 0;
+      if (countA !== countB) return countA - countB;
+      return tieBreaker(a, b);
+    });
+    return list.map(c => ({
+      ...c,
+      totalMessageCount: totalMessagesByClient[c.id] ?? 0
+    }));
+  };
 
-  // Limita colunas de ausentes aos clientes mais relevantes (lead_score DESC)
-  const MAX_ABSENT = 1000;
-  const col45dLimited = col45d.slice(0, MAX_ABSENT);
-  const col90dLimited = col90d.slice(0, MAX_ABSENT);
+  const byLeadScoreDesc = (a: KanbanClient, b: KanbanClient) => (b.lead_score ?? 0) - (a.lead_score ?? 0);
+  const byNameAsc = (a: KanbanClient, b: KanbanClient) => (a.name || '').localeCompare(b.name || '');
+  const byLastPurchaseDesc = (a: KanbanClient, b: KanbanClient) =>
+    new Date(b.last_purchase_date!).getTime() - new Date(a.last_purchase_date!).getTime();
+  const byExpireAsc = (a: KanbanClient, b: KanbanClient) =>
+    new Date(a.next_expire_date!).getTime() - new Date(b.next_expire_date!).getTime();
 
   return {
-    colEventos,
-    colKits,
-    colCorridaAlphaville,
-    colBpe25,
-    colLeadsWhatsapp,
-    colPosVenda,
-    col1d,
-    col5d,
-    col10d,
-    col15d,
-    col45d: col45dLimited,
-    col90d: col90dLimited
+    colEventos: sortByTotalMessagesFirst(colEventos, byLeadScoreDesc),
+    colKits: sortByTotalMessagesFirst(colKits, byLeadScoreDesc),
+    colCorridaAlphaville: sortByTotalMessagesFirst(colCorridaAlphaville, byNameAsc),
+    colBpe25: sortByTotalMessagesFirst(colBpe25, byNameAsc),
+    colLeadsWhatsapp: sortByTotalMessagesFirst(colLeadsWhatsapp, byNameAsc),
+    colPosVenda: sortByTotalMessagesFirst(colPosVenda, byLastPurchaseDesc),
+    col1d: sortByTotalMessagesFirst(col1d, byExpireAsc),
+    col5d: sortByTotalMessagesFirst(col5d, byExpireAsc),
+    col10d: sortByTotalMessagesFirst(col10d, byExpireAsc),
+    col15d: sortByTotalMessagesFirst(col15d, byExpireAsc),
+    col45d: sortByTotalMessagesFirst(col45d, byLeadScoreDesc),
+    col90d: sortByTotalMessagesFirst(col90d, byLeadScoreDesc)
   };
 }
 
